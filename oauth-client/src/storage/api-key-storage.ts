@@ -4,11 +4,15 @@
  * Supports Node.js, Electron, Web, and Mobile environments
  */
 
+import { readEncryptedFiles, writeEncryptedFiles, type EncryptedFilePair } from './file-key';
+
 // Lazy-loaded Node.js modules (only imported when running in Node.js)
 let _fs: typeof import('fs') | null = null;
 let _path: typeof import('path') | null = null;
 let _os: typeof import('os') | null = null;
 let _crypto: typeof import('crypto') | null = null;
+
+const API_KEY_FILE_SALT = 'lanonasis-mcp-api-key-2024';
 
 async function getNodeModules() {
   if (_fs && _path && _os && _crypto) {
@@ -357,75 +361,36 @@ export class ApiKeyStorage {
 
   // ==================== Node.js File Storage ====================
 
+  private async fileNames(): Promise<EncryptedFilePair> {
+    const { path, os } = await getNodeModules();
+    const dir = path.join(os.homedir(), '.lanonasis');
+    return { stableFile: path.join(dir, 'api-key.v2.enc'), legacyFile: path.join(dir, 'api-key.enc') };
+  }
+
   private async storeToFile(keyString: string): Promise<void> {
     if (!this.isNode()) return;
-    
-    const { fs, path, os, crypto } = await getNodeModules();
-    const configDir = path.join(os.homedir(), '.lanonasis');
-    const keyFile = path.join(configDir, 'api-key.enc');
-    
-    // Ensure directory exists with secure permissions
-    await fs.promises.mkdir(configDir, { recursive: true, mode: 0o700 });
-    
-    // Encrypt API key with AES-256-GCM (more secure than CBC)
-    const key = await this.getFileEncryptionKey();
-    const iv = crypto.randomBytes(16);
-    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-    
-    let encrypted = cipher.update(keyString, 'utf8', 'hex');
-    encrypted += cipher.final('hex');
-    
-    // Get authentication tag for GCM
-    const authTag = cipher.getAuthTag();
-    
-    // Store with IV and auth tag
-    const data = iv.toString('hex') + ':' + authTag.toString('hex') + ':' + encrypted;
-    await fs.promises.writeFile(keyFile, data, { mode: 0o600 });
+    await writeEncryptedFiles(await getNodeModules(), await this.fileNames(), API_KEY_FILE_SALT, keyString);
   }
 
   private async retrieveFromFile(): Promise<string | null> {
     if (!this.isNode()) return null;
-    
-    const { fs, path, os, crypto } = await getNodeModules();
-    const keyFile = path.join(os.homedir(), '.lanonasis', 'api-key.enc');
-    
-    try {
-      const data = await fs.promises.readFile(keyFile, 'utf8');
-      const [ivHex, authTagHex, encrypted] = data.split(':');
-      
-      if (!ivHex || !authTagHex || !encrypted) {
-        throw new Error('Invalid encrypted file format');
-      }
-      
-      const key = await this.getFileEncryptionKey();
-      const iv = Buffer.from(ivHex, 'hex');
-      const authTag = Buffer.from(authTagHex, 'hex');
-      const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-      
-      decipher.setAuthTag(authTag);
-      
-      let decrypted = decipher.update(encrypted, 'hex', 'utf8');
-      decrypted += decipher.final('utf8');
-      
-      return decrypted;
-    } catch {
-      // File doesn't exist or decryption failed
-      return null;
-    }
+    return readEncryptedFiles(await getNodeModules(), await this.fileNames(), API_KEY_FILE_SALT);
   }
 
   private async deleteFile(): Promise<void> {
     if (!this.isNode()) return;
-    
-    const { fs, path, os } = await getNodeModules();
-    const keyFile = path.join(os.homedir(), '.lanonasis', 'api-key.enc');
-    
-    try {
-      await fs.promises.unlink(keyFile);
-    } catch {
-      // Ignore if file doesn't exist
+
+    const { fs } = await getNodeModules();
+    const { stableFile, legacyFile } = await this.fileNames();
+    for (const file of [stableFile, legacyFile]) {
+      try {
+        await fs.promises.unlink(file);
+      } catch {
+        // Ignore if file doesn't exist
+      }
     }
   }
+
 
   private async retrieveLegacyFromFile(): Promise<string | null> {
     if (!this.isNode()) return null;
@@ -452,15 +417,6 @@ export class ApiKeyStorage {
     } catch {
       // Ignore errors
     }
-  }
-
-  private async getFileEncryptionKey(): Promise<Buffer> {
-    const { os, crypto } = await getNodeModules();
-    // Derive key from machine ID + user + fixed salt
-    const machineId = os.hostname() + os.userInfo().username;
-    const salt = 'lanonasis-mcp-api-key-2024';
-    
-    return crypto.pbkdf2Sync(machineId, salt, 100000, 32, 'sha256');
   }
 
   // ==================== Web Encryption ====================

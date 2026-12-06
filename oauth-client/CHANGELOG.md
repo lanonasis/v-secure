@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.5]
+
+### Fixed
+- The Node.js file fallback (used when `keytar` is missing or has no secret service) no longer loses stored credentials when the machine's hostname changes. It used to derive its AES key from `os.hostname()`, which macOS changes with the network (`Mac.lan` → `Mac.home`), so the CLI reported a valid API key as logged out after a few hours. Files are now encrypted with a key derived from a random per-user secret, `~/.lanonasis/storage.key` (mode 0600), and stored in `api-key.v2.enc` and `mcp-tokens.v2.enc`.
+- Credentials saved by earlier versions are read under the current hostname and its `.local` / `.lan` / `.home` / `.localdomain` variants (plus `LANONASIS_PREVIOUS_HOSTNAME`, comma-separated) and copied to the stable file on first read.
+- The hostname-keyed `api-key.enc` / `mcp-tokens.enc` are still written on every store, so clients bundling 2.0.4 or earlier keep reading credentials saved by this version. `clear()` removes both copies.
+- An unreadable credentials file now logs one warning that names the likely cause, instead of failing silently.
+
 ## [2.0.4] - 2026-03-27
 
 ### Fixed
