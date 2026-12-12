@@ -1,4 +1,7 @@
 import { TokenResponse } from '../types';
+import { readEncryptedFiles, writeEncryptedFiles, type EncryptedFilePair } from './file-key';
+
+const TOKEN_FILE_SALT = 'lanonasis-mcp-oauth-2024';
 
 // Lazy-loaded Node.js modules (only imported when running in Node.js)
 let _fs: typeof import('fs') | null = null;
@@ -211,92 +214,36 @@ export class TokenStorage implements TokenStorageAdapter {
   }
 
 
+  private async fileNames(): Promise<EncryptedFilePair> {
+    const { path, os } = await getNodeModules();
+    const dir = path.join(os.homedir(), '.lanonasis');
+    return { stableFile: path.join(dir, 'mcp-tokens.v2.enc'), legacyFile: path.join(dir, 'mcp-tokens.enc') };
+  }
+
   private async storeToFile(tokenString: string): Promise<void> {
     if (!this.isNode()) return;
-    
-    const { fs, path, os, crypto } = await getNodeModules();
-    const configDir = path.join(os.homedir(), '.lanonasis');
-    const tokenFile = path.join(configDir, 'mcp-tokens.enc');
-    
-    // Ensure directory exists
-    await fs.promises.mkdir(configDir, { recursive: true });
-      
-    // Encrypt tokens (AES-256-GCM)
-    const key = await this.getFileEncryptionKey();
-    const iv = crypto.randomBytes(16);
-    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-    
-    let encrypted = cipher.update(tokenString, 'utf8', 'hex');
-    encrypted += cipher.final('hex');
-    const authTag = cipher.getAuthTag().toString('hex');
-      
-    // Store with IV and auth tag for integrity
-    const data = [iv.toString('hex'), authTag, encrypted].join(':');
-    await fs.promises.writeFile(tokenFile, data, { mode: 0o600 });
+    await writeEncryptedFiles(await getNodeModules(), await this.fileNames(), TOKEN_FILE_SALT, tokenString);
   }
 
   private async retrieveFromFile(): Promise<string | null> {
     if (!this.isNode()) return null;
-    
-    const { fs, path, os, crypto } = await getNodeModules();
-    const tokenFile = path.join(os.homedir(), '.lanonasis', 'mcp-tokens.enc');
-    
-    try {
-      const data = await fs.promises.readFile(tokenFile, 'utf8');
-      const parts = data.split(':');
-      const key = await this.getFileEncryptionKey();
-
-      // Preferred: AES-GCM (iv:auth:cipher)
-      if (parts.length === 3) {
-        const [ivHex, authTagHex, encrypted] = parts;
-        const iv = Buffer.from(ivHex, 'hex');
-        const authTag = Buffer.from(authTagHex, 'hex');
-        const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-        decipher.setAuthTag(authTag);
-
-        let decrypted = decipher.update(encrypted, 'hex', 'utf8');
-        decrypted += decipher.final('utf8');
-        return decrypted;
-      }
-
-      // Legacy fallback: AES-CBC (iv:cipher)
-      if (parts.length === 2) {
-        const [ivHex, encrypted] = parts;
-        const iv = Buffer.from(ivHex, 'hex');
-        const decipher = crypto.createDecipheriv('aes-256-cbc', key, iv);
-
-        let decrypted = decipher.update(encrypted, 'hex', 'utf8');
-        decrypted += decipher.final('utf8');
-        return decrypted;
-      }
-
-      throw new Error('Invalid encrypted token format');
-    } catch {
-      return null;
-    }
+    return readEncryptedFiles(await getNodeModules(), await this.fileNames(), TOKEN_FILE_SALT);
   }
 
   private async deleteFile(): Promise<void> {
     if (!this.isNode()) return;
-    
-    const { fs, path, os } = await getNodeModules();
-    const tokenFile = path.join(os.homedir(), '.lanonasis', 'mcp-tokens.enc');
-    
-    try {
-      await fs.promises.unlink(tokenFile);
-    } catch {
-      // Ignore if file doesn't exist
+
+    const { fs } = await getNodeModules();
+    const { stableFile, legacyFile } = await this.fileNames();
+    for (const file of [stableFile, legacyFile]) {
+      try {
+        await fs.promises.unlink(file);
+      } catch {
+        // Ignore if file doesn't exist
+      }
     }
   }
 
-  private async getFileEncryptionKey(): Promise<Buffer> {
-    const { os, crypto } = await getNodeModules();
-    // Derive key from machine ID + fixed salt
-    const machineId = os.hostname() + os.userInfo().username;
-    const salt = 'lanonasis-mcp-oauth-2024';
-    
-    return crypto.pbkdf2Sync(machineId, salt, 100000, 32, 'sha256');
-  }
 
   private async encrypt(text: string): Promise<string> {
     if (typeof window === 'undefined' || !window.crypto?.subtle) {
