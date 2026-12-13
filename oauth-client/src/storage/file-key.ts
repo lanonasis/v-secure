@@ -45,15 +45,27 @@ async function readSecret(mods: NodeModules): Promise<Buffer | null> {
 async function createSecret(mods: NodeModules): Promise<Buffer> {
   const dir = storageDir(mods);
   await mods.fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+  const target = mods.path.join(dir, SECRET_FILE);
   const secret = mods.crypto.randomBytes(SECRET_BYTES);
+  // Write the whole secret to a private temp file, then publish it with an
+  // exclusive hard link. A reader never sees a half-written secret, and if
+  // another process published first we use theirs.
+  const tmp = `${target}.${process.pid}.${mods.crypto.randomBytes(6).toString('hex')}.tmp`;
+  await mods.fs.promises.writeFile(tmp, secret.toString('hex'), { mode: 0o600, flag: 'wx' });
   try {
-    // 'wx' fails if another process created it first; use theirs then.
-    await mods.fs.promises.writeFile(mods.path.join(dir, SECRET_FILE), secret.toString('hex'), { mode: 0o600, flag: 'wx' });
-    return secret;
-  } catch {
-    const existing = await readSecret(mods);
-    if (existing) return existing;
-    throw new Error('Unable to create file storage secret');
+    try {
+      await mods.fs.promises.link(tmp, target);
+      return secret;
+    } catch {
+      const existing = await readSecret(mods);
+      if (existing) return existing;
+      // A secret file exists but is unusable (written by an older version
+      // that crashed mid-write). It can never decrypt anything, so replace it.
+      await mods.fs.promises.rename(tmp, target);
+      return secret;
+    }
+  } finally {
+    await mods.fs.promises.unlink(tmp).catch(() => {});
   }
 }
 
@@ -67,23 +79,31 @@ export async function stableFileKey(mods: NodeModules, salt: string): Promise<Bu
   return deriveStableKey(mods, secret, salt);
 }
 
-/**
- * Keys to try on read, stable key first (when the secret exists), then the
- * legacy hostname-derived keys for the current name and its usual variants.
- * LANONASIS_PREVIOUS_HOSTNAME (comma-separated) adds names to try by hand.
- */
-export async function readableFileKeys(mods: NodeModules, salt: string): Promise<{ stable: Buffer | null; legacy: Buffer[] }> {
-  const secret = await readSecret(mods);
-  const stable = secret ? deriveStableKey(mods, secret, salt) : null;
+const LEGACY_ITERATIONS = 100000;
 
+function legacyKey(mods: NodeModules, hostname: string, salt: string): Buffer {
+  return mods.crypto.pbkdf2Sync(hostname + mods.os.userInfo().username, salt, LEGACY_ITERATIONS, 32, 'sha256');
+}
+
+/** Stable key for reads, or null when the per-user secret does not exist yet. */
+async function readableStableKey(mods: NodeModules, salt: string): Promise<Buffer | null> {
+  const secret = await readSecret(mods);
+  return secret ? deriveStableKey(mods, secret, salt) : null;
+}
+
+/**
+ * Legacy hostname-derived keys for the current name and its usual variants.
+ * LANONASIS_PREVIOUS_HOSTNAME (comma-separated) adds names to try by hand.
+ * Each key costs a 100k-round PBKDF2, so derive them lazily, only when a
+ * legacy file actually has to be read.
+ */
+function* legacyKeys(mods: NodeModules, salt: string): Generator<Buffer> {
   const current = mods.os.hostname();
   const short = current.split('.')[0];
   const extra = (process.env.LANONASIS_PREVIOUS_HOSTNAME || '').split(',').map((h) => h.trim()).filter(Boolean);
-  const hostnames = [...new Set([current, ...HOST_SUFFIXES.map((s) => short + s), ...extra])];
-  const username = mods.os.userInfo().username;
-  const legacy = hostnames.map((h) => mods.crypto.pbkdf2Sync(h + username, salt, 100000, 32, 'sha256'));
-
-  return { stable, legacy };
+  for (const hostname of new Set([current, ...HOST_SUFFIXES.map((s) => short + s), ...extra])) {
+    yield legacyKey(mods, hostname, salt);
+  }
 }
 
 /** Encrypts as iv:authTag:ciphertext (hex, AES-256-GCM). */
@@ -135,37 +155,98 @@ async function readFile(mods: NodeModules, file: string): Promise<string | null>
   }
 }
 
-/** Writes both copies: the stable one, and the hostname-keyed one older clients read. */
+/** Both callers store JSON. CBC padding can succeed under a wrong key, so check the plaintext. */
+function isUsable(plaintext: string | null): plaintext is string {
+  if (plaintext === null) return false;
+  try {
+    JSON.parse(plaintext);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function mtimeMs(mods: NodeModules, file: string): Promise<number | null> {
+  try {
+    return (await mods.fs.promises.stat(file)).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Writes both copies. The hostname-keyed copy goes first and the stable copy
+ * last, so after our own write the stable file is never older than the legacy
+ * one. A newer legacy file therefore means an older client has written since.
+ */
 export async function writeEncryptedFiles(mods: NodeModules, files: EncryptedFilePair, salt: string, plaintext: string): Promise<void> {
   const stable = await stableFileKey(mods, salt);
+  await writeFile(mods, files.legacyFile, encryptForFile(mods, legacyKey(mods, mods.os.hostname(), salt), plaintext));
   await writeFile(mods, files.stableFile, encryptForFile(mods, stable, plaintext));
-  const { legacy } = await readableFileKeys(mods, salt);
-  await writeFile(mods, files.legacyFile, encryptForFile(mods, legacy[0], plaintext));
+}
+
+/** Decrypts the legacy file under each candidate hostname key; the first plaintext that parses wins. */
+function decryptLegacy(mods: NodeModules, legacyData: string, salt: string): string | null {
+  for (const key of legacyKeys(mods, salt)) {
+    const plaintext = decryptFromFile(mods, key, legacyData);
+    if (isUsable(plaintext)) return plaintext;
+  }
+  return null;
+}
+
+/**
+ * Copies a legacy hit onto the stable file. Best-effort: the plaintext is
+ * already in hand, so a read-only directory must not turn it into a miss.
+ * The stable file is created exclusively, so this never overwrites a newer
+ * write, and it is backed out if the legacy file was cleared meanwhile.
+ */
+async function migrateToStable(mods: NodeModules, files: EncryptedFilePair, salt: string, plaintext: string, replace: boolean): Promise<void> {
+  try {
+    const stableKey = await stableFileKey(mods, salt);
+    const data = encryptForFile(mods, stableKey, plaintext);
+    if (replace) {
+      await writeFile(mods, files.stableFile, data);
+    } else {
+      await mods.fs.promises.mkdir(mods.path.dirname(files.stableFile), { recursive: true, mode: 0o700 });
+      await mods.fs.promises.writeFile(files.stableFile, data, { mode: 0o600, flag: 'wx' });
+    }
+    if ((await readFile(mods, files.legacyFile)) === null) {
+      await mods.fs.promises.unlink(files.stableFile).catch(() => {});
+    }
+  } catch {
+    // Leave the legacy file as the source of truth; the next read retries.
+  }
 }
 
 /**
  * Reads the stable copy, then falls back to the hostname-keyed copy under the
  * current and earlier hostnames. A legacy hit is copied to the stable file and
- * the legacy file is left as it is, so older clients keep reading it.
+ * the legacy file is left as it is, so older clients keep reading it. If an
+ * older client rewrote the legacy file after the stable copy, that newer
+ * credential wins.
  */
 export async function readEncryptedFiles(mods: NodeModules, files: EncryptedFilePair, salt: string): Promise<string | null> {
-  const { stable, legacy } = await readableFileKeys(mods, salt);
-
+  const stable = await readableStableKey(mods, salt);
   const stableData = stable ? await readFile(mods, files.stableFile) : null;
-  if (stable && stableData !== null) {
-    const plaintext = decryptFromFile(mods, stable, stableData);
-    if (plaintext !== null) return plaintext;
+  const stablePlaintext = stable && stableData !== null ? decryptFromFile(mods, stable, stableData) : null;
+
+  if (isUsable(stablePlaintext)) {
+    // No PBKDF2 work unless the legacy file changed after our last write.
+    const [legacyTime, stableTime] = await Promise.all([mtimeMs(mods, files.legacyFile), mtimeMs(mods, files.stableFile)]);
+    if (legacyTime === null || stableTime === null || legacyTime <= stableTime) return stablePlaintext;
+    const legacyData = await readFile(mods, files.legacyFile);
+    const newer = legacyData === null ? null : decryptLegacy(mods, legacyData, salt);
+    if (newer === null || newer === stablePlaintext) return stablePlaintext;
+    await migrateToStable(mods, files, salt, newer, true);
+    return newer;
   }
 
   const legacyData = await readFile(mods, files.legacyFile);
   if (legacyData === null) return null;
-  for (const key of legacy) {
-    const plaintext = decryptFromFile(mods, key, legacyData);
-    if (plaintext !== null) {
-      const stableKey = await stableFileKey(mods, salt);
-      await writeFile(mods, files.stableFile, encryptForFile(mods, stableKey, plaintext)).catch(() => {});
-      return plaintext;
-    }
+  const plaintext = decryptLegacy(mods, legacyData, salt);
+  if (plaintext !== null) {
+    await migrateToStable(mods, files, salt, plaintext, stableData !== null);
+    return plaintext;
   }
 
   console.warn(`Stored credentials in ${files.legacyFile} could not be decrypted (the machine name may have changed). Log in again to restore them.`);
