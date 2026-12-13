@@ -10,6 +10,7 @@ export default defineConfig([
   ...nextTs,
   globalIgnores([
     '.next/**',
+    '.vercel/**',
     'node_modules/**',
     'out/**',
     'build/**',
