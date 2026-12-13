@@ -7,12 +7,21 @@ import { tmpdir, userInfo } from 'os';
 // The file fallback used to derive its AES key from os.hostname(). macOS
 // renames the host when the network changes (Mac.lan -> Mac.home), so a stored
 // API key became undecryptable and the CLI reported the user as logged out.
-const state = vi.hoisted(() => ({ hostname: 'Mac.lan', home: '' }));
+const state = vi.hoisted(() => ({ hostname: 'Mac.lan', home: '', pbkdf2Calls: 0 }));
 
 vi.mock('os', async (importOriginal) => {
   const real = await importOriginal<typeof import('os')>();
   const patched = { ...real, hostname: () => state.hostname, homedir: () => state.home };
   return { ...patched, default: patched };
+});
+
+vi.mock('crypto', async (importOriginal) => {
+  const real = await importOriginal<typeof import('crypto')>();
+  const pbkdf2Sync = (...args: Parameters<typeof real.pbkdf2Sync>) => {
+    state.pbkdf2Calls++;
+    return real.pbkdf2Sync(...args);
+  };
+  return { ...real, pbkdf2Sync, default: { ...real, pbkdf2Sync } };
 });
 
 vi.mock('keytar', () => {
@@ -107,5 +116,61 @@ describe('file storage survives a hostname change', () => {
     state.hostname = 'Mac.home';
     expect(await new ApiKeyStorage().getApiKey()).toBeNull();
     expect(realFs.readdirSync(realPath.join(state.home, '.lanonasis')).filter((f) => f.endsWith('.enc'))).toEqual([]);
+  });
+
+  describe('review hardening', () => {
+    const dir = () => realPath.join(state.home, '.lanonasis');
+    const secretFile = () => realPath.join(dir(), 'storage.key');
+
+    it('replaces an unusable (truncated) storage secret instead of failing forever', async () => {
+      realFs.mkdirSync(dir(), { recursive: true });
+      realFs.writeFileSync(secretFile(), '');
+      await new ApiKeyStorage().store({ apiKey: 'lano_recovered' });
+      state.hostname = 'Mac.home';
+      expect(await new ApiKeyStorage().getApiKey()).toBe('lano_recovered');
+      expect(realFs.readdirSync(dir()).filter((f) => f.endsWith('.tmp'))).toEqual([]);
+    });
+
+    it('never leaves a temp file behind after creating the secret', async () => {
+      await new ApiKeyStorage().store({ apiKey: 'lano_clean' });
+      expect(realFs.readdirSync(dir()).filter((f) => f.endsWith('.tmp'))).toEqual([]);
+    });
+
+    it('prefers a credential an older client wrote to the hostname-keyed file afterwards', async () => {
+      await new ApiKeyStorage().store({ apiKey: 'lano_new_client' });
+      const legacy = realPath.join(dir(), 'api-key.enc');
+      writeLegacyFile(legacy, JSON.stringify({ apiKey: 'lano_old_client' }), 'Mac.lan', 'lanonasis-mcp-api-key-2024');
+      const later = new Date(Date.now() + 5000);
+      realFs.utimesSync(legacy, later, later);
+      expect(await new ApiKeyStorage().getApiKey()).toBe('lano_old_client');
+      // and the newer credential is now what the stable copy holds
+      state.hostname = 'Mac.home';
+      expect(await new ApiKeyStorage().getApiKey()).toBe('lano_old_client');
+    });
+
+    it('does not derive legacy keys when the stable copy is current', async () => {
+      await new ApiKeyStorage().store({ apiKey: 'lano_fast' });
+      state.pbkdf2Calls = 0;
+      expect(await new ApiKeyStorage().getApiKey()).toBe('lano_fast');
+      expect(state.pbkdf2Calls).toBe(0);
+    });
+
+    it('still returns a legacy credential when the directory cannot be written', async () => {
+      const legacy = realPath.join(dir(), 'api-key.enc');
+      writeLegacyFile(legacy, JSON.stringify({ apiKey: 'lano_readonly' }), 'Mac.lan', 'lanonasis-mcp-api-key-2024');
+      realFs.chmodSync(dir(), 0o500);
+      try {
+        expect(await new ApiKeyStorage().getApiKey()).toBe('lano_readonly');
+      } finally {
+        realFs.chmodSync(dir(), 0o700);
+      }
+    });
+
+    it('rejects a wrong-hostname CBC decrypt that is not valid JSON and keeps looking', async () => {
+      const legacy = realPath.join(dir(), 'api-key.enc');
+      writeLegacyFile(legacy, JSON.stringify({ apiKey: 'lano_right_host' }), 'Mac.local', 'lanonasis-mcp-api-key-2024');
+      state.hostname = 'Mac.lan';
+      expect(await new ApiKeyStorage().getApiKey()).toBe('lano_right_host');
+    });
   });
 });
