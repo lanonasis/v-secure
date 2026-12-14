@@ -32,7 +32,7 @@
     "@vercel/microfrontends": "^2.4.1",
     "@testing-library/jest-dom": "^7.0.1",
     "@testing-library/react": "^16.3.1",
-    "@types/node": "^26.2.0",
+    "@types/node": "^26.6.12",
     "@types/react": "^18.3.27",
     "@types/react-dom": "^18.3.7",
     "@vitejs/plugin-react": "^4.3.4",
